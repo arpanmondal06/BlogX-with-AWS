@@ -1,0 +1,83 @@
+pipeline {
+  agent any
+
+  environment {
+    AWS_REGION = 'us-east-1'                    // change as needed
+    ECR_REPOSITORY = 'your-ecr-repo-name'       // e.g. blogx-frontend
+    ECR_ACCOUNT_ID = '123456789012'             // your AWS account id
+    IMAGE_TAG = "${env.BUILD_NUMBER}"
+    ECS_CLUSTER = 'blogx-cluster'
+    ECS_SERVICE = 'blogx-frontend-service'
+    S3_ARTIFACT_BUCKET = 'your-s3-bucket-for-artifacts' // optional
+  }
+
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+      }
+    }
+
+    stage('Install & Build') {
+      steps {
+        sh 'npm ci --legacy-peer-deps'
+        sh 'npm run build'
+      }
+    }
+
+    stage('Login to ECR') {
+      steps {
+        withCredentials([[
+          $class: 'AmazonWebServicesCredentialsBinding',
+          credentialsId: 'aws-creds'    // configure AWS credentials in Jenkins
+        ]]) {
+          sh """
+            aws --version
+            aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ECR_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+          """
+        }
+      }
+    }
+
+    stage('Build & Push Image') {
+      steps {
+        sh """
+          IMAGE=${ECR_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${ECR_REPOSITORY}:${IMAGE_TAG}
+          docker build -t ${IMAGE} .
+          docker push ${IMAGE}
+        """
+      }
+    }
+
+    stage('Upload artifacts to S3 (optional)') {
+      steps {
+        sh """
+          # Upload build artifacts to S3 if you want serverless hosting or backups
+          aws s3 sync dist/ s3://${S3_ARTIFACT_BUCKET}/blogx/${IMAGE_TAG}/
+        """
+      }
+    }
+
+    stage('Deploy to ECS') {
+      steps {
+        sh """
+          # Create new task definition JSON from existing or template (here we use aws ecs update-service trick)
+          aws ecs update-service \
+            --cluster ${ECS_CLUSTER} \
+            --service ${ECS_SERVICE} \
+            --force-new-deployment \
+            --region ${AWS_REGION}
+        """
+      }
+    }
+  }
+
+  post {
+    success {
+      echo "Deployed ${ECR_REPOSITORY}:${IMAGE_TAG}"
+    }
+    failure {
+      echo "Build or deploy failed"
+    }
+  }
+}
